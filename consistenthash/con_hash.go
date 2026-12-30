@@ -21,6 +21,8 @@ type Map struct {
 	hashMap map[int]string
 	// 节点到虚拟节点数量的映射
 	nodeReplicas map[string]int
+	// 保护 nodeCounts 的读写锁（加锁顺序始终在 mu 之后）
+	countsMu sync.RWMutex
 	// 节点负载统计
 	nodeCounts map[string]int64
 	// 总请求数
@@ -104,7 +106,9 @@ func (m *Map) Remove(node string) error {
 	}
 
 	delete(m.nodeReplicas, node)
+	m.countsMu.Lock()
 	delete(m.nodeCounts, node)
+	m.countsMu.Unlock()
 	return nil
 }
 
@@ -133,8 +137,9 @@ func (m *Map) Get(key string) string {
 	}
 
 	node := m.hashMap[m.keys[idx]]
-	count := m.nodeCounts[node]
-	m.nodeCounts[node] = count + 1
+	m.countsMu.Lock()
+	m.nodeCounts[node]++
+	m.countsMu.Unlock()
 	atomic.AddInt64(&m.totalRequests, 1)
 
 	return node
@@ -152,20 +157,30 @@ func (m *Map) addNode(node string, replicas int) {
 
 // checkAndRebalance 检查并重新平衡虚拟节点
 func (m *Map) checkAndRebalance() {
-	if atomic.LoadInt64(&m.totalRequests) < 1000 {
+	total := atomic.LoadInt64(&m.totalRequests)
+	if total < 1000 {
 		return // 样本太少，不进行调整
 	}
 
 	// 计算负载情况
-	avgLoad := float64(m.totalRequests) / float64(len(m.nodeReplicas))
+	m.mu.RLock()
+	nodeCount := len(m.nodeReplicas)
+	if nodeCount == 0 {
+		m.mu.RUnlock()
+		return
+	}
+	avgLoad := float64(total) / float64(nodeCount)
 	var maxDiff float64
 
+	m.countsMu.RLock()
 	for _, count := range m.nodeCounts {
 		diff := math.Abs(float64(count) - avgLoad)
 		if diff/avgLoad > maxDiff {
 			maxDiff = diff / avgLoad
 		}
 	}
+	m.countsMu.RUnlock()
+	m.mu.RUnlock()
 
 	// 如果负载不均衡度超过阈值，调整虚拟节点
 	if maxDiff > m.config.LoadBalanceThreshold {
@@ -178,10 +193,20 @@ func (m *Map) rebalanceNodes() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	avgLoad := float64(m.totalRequests) / float64(len(m.nodeReplicas))
+	if len(m.nodeReplicas) == 0 {
+		return
+	}
+	avgLoad := float64(atomic.LoadInt64(&m.totalRequests)) / float64(len(m.nodeReplicas))
+
+	m.countsMu.RLock()
+	countsSnapshot := make(map[string]int64, len(m.nodeCounts))
+	for node, count := range m.nodeCounts {
+		countsSnapshot[node] = count
+	}
+	m.countsMu.RUnlock()
 
 	// 调整每个节点的虚拟节点数量
-	for node, count := range m.nodeCounts {
+	for node, count := range countsSnapshot {
 		currentReplicas := m.nodeReplicas[node]
 		loadRatio := float64(count) / avgLoad
 
@@ -212,9 +237,11 @@ func (m *Map) rebalanceNodes() {
 	}
 
 	// 重置计数器
+	m.countsMu.Lock()
 	for node := range m.nodeCounts {
 		m.nodeCounts[node] = 0
 	}
+	m.countsMu.Unlock()
 	atomic.StoreInt64(&m.totalRequests, 0)
 
 	// 重新排序
@@ -232,9 +259,11 @@ func (m *Map) GetStats() map[string]float64 {
 		return stats
 	}
 
+	m.countsMu.RLock()
 	for node, count := range m.nodeCounts {
 		stats[node] = float64(count) / float64(total)
 	}
+	m.countsMu.RUnlock()
 	return stats
 }
 
